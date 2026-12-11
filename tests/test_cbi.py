@@ -3,10 +3,11 @@ import datetime
 import httpx
 import pytest
 from conftest import FIXTURES, fixture
+from pypdf import PageObject
 
 from cbi_mcp import http
 from cbi_mcp.bank import _jalali_to_gregorian
-from cbi_mcp.stats import monetary_aggregates
+from cbi_mcp.stats import monetary_aggregates, parse_auction, parse_omo
 
 pytestmark = pytest.mark.anyio
 
@@ -251,7 +252,15 @@ def test_monetary_aggregates_from_major_variables_sheet():
 
 
 async def test_bond_auctions_parse_result_table(client, site):
-    site["/category/News.aspx"] = fixture("news_home.html")
+    site["/category/News.aspx"] = """
+        <tr><td><span class="ContentDate">۱۴۰۵/۰۹/۱۸</span></td><td>
+        <a href="/showitem/37374.aspx">نتیجه هفتمین حراج خرید قطعی اوراق مالی اسلامی دولتی</a>
+        </td></tr>
+    """ + fixture("news_home.html")
+    site["/showitem/37374.aspx"] = """
+        <h3 class="pagetitle">نتیجه هفتمین حراج خرید قطعی اوراق مالی اسلامی دولتی</h3>
+        <div class="Content">ارزش کل خرید اوراق در حراج هفتم (هزار میلیارد ریال) 20.0</div>
+    """
     site["/showitem/36648.aspx"] = fixture("auction_item.html")
     r = (await client.call_tool("cb_bond_auctions", {"limit": 1})).structured_content
     a = r["auctions"][0]
@@ -261,6 +270,13 @@ async def test_bond_auctions_parse_result_table(client, site):
     bond = next(b for b in a["bonds"] if b["symbol"] == "اراد299")
     assert (bond["offered"], bond["sold"], bond["yield_public_pct"]) == (69.5, 50.0, 39.6)
     assert [b["symbol"] for b in a["bonds"]] == ["اراد296", "اراد297", "اراد299", "اراد313", "اراد314"]
+
+
+def test_bond_auction_with_no_result_table():
+    assert parse_auction("نتیجه چهل و دومین مرحله حراج اوراق بدهی دولتی اعلام شد") == {
+        "bonds": [],
+        "unit": "trillion rials (هزار میلیارد ریال)",
+    }
 
 
 async def test_open_market_lists_reports_and_reads_latest_pdf(client, site):
@@ -277,6 +293,34 @@ async def test_open_market_lists_reports_and_reads_latest_pdf(client, site):
         "min_repo_rate_pct": 23.0,
         "matured": 703.1,
         "outstanding": 700.0,
+    }
+
+
+def test_open_market_extracts_repo_figures_with_stance_and_accepted_rate(monkeypatch):
+    extracted = """شماره حراج 36
+موضع عملياتی بانک مرکزی توافق بازخريد
+ت داد بانک تا و موساات اع راری غيربانکی شرکت کننده در حراج 21
+ارزش سگارشتای ارسالشده (تزار ميليارد ريال) 4573.2
+ارزش سگارشتای ذيرف ه شده – توافق بازخريد (تزار ميليارد ريال) 4573.2
+)مدت توافق بازخريد (روز 7
+)حداقل نرخ توافق بازخريد (درصد 32.00
+حداقل نرخ توافقبازخريد مورد ذيرش (درصد) 32.50
+ارزش توافق بازخريد سررسيدشده (تزار ميليارد ريال) 3934.6
+ارزش مانده توافق بازخريد سررسيدنشده - (تزار ميليارد ريال) 4573.2
+"""
+    monkeypatch.setattr(PageObject, "extract_text", lambda self: extracted)
+    assert parse_omo((FIXTURES / "omo.pdf").read_bytes()) == {
+        "auction_no": 36,
+        "repo": {
+            "banks_participating": 21,
+            "orders_sent": 4573.2,
+            "orders_accepted": 4573.2,
+            "repo_days": 7,
+            "min_repo_rate_pct": 32.5,
+            "matured": 3934.6,
+            "outstanding": 4573.2,
+        },
+        "outright_purchase_bids": False,
     }
 
 

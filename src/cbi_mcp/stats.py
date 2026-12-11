@@ -233,9 +233,9 @@ def parse_auction(text: str) -> dict[str, Any]:
     cuts = [(k, m.start()) for k, p in _AUCTION_ROWS if (m := re.search(p, t))]
     totals = re.findall(r"ارزش کل فروش[^()]*\([^)]*\)\s*([\d.]+)", t)
     cuts.sort(key=lambda x: x[1])
-    ends = [c[1] for c in cuts[1:]] + [len(t)]
     rows: dict[str, list[float | None]] = {}
-    for (k, start), end in zip(cuts, ends, strict=True):
+    for i, (k, start) in enumerate(cuts):
+        end = cuts[i + 1][1] if i + 1 < len(cuts) else len(t)
         seg = t[start:end].split(" ارزش کل فروش")[0]
         seg = seg.rsplit(")", 1)[-1]
         rows[k] = [None if v == "-" else float(v) for v in re.findall(r"(?<![\w.])(?:\d+(?:\.\d+)?|-)(?![\w.-])", seg)]
@@ -258,7 +258,7 @@ async def cb_bond_auctions(
     limit: Annotated[int, Field(description="Newest results to read (1-6).", ge=1, le=6)] = 2,
     year: Annotated[int | None, Field(description="Jalali year. Default: current.", ge=1399, le=1500)] = None,
 ) -> dict[str, Any]:
-    """Get the results of the Central Bank's weekly government Islamic securities (sukuk) auctions: sold amounts and yields.
+    """Get the Central Bank's weekly government Islamic securities (sukuk) sale auction results.
 
     Per bond symbol (e.g. اراد314): amount offered, orders sent and accepted, yield to maturity (percent), amount
     sold, plus auction and year totals, in trillion rials. Full text: cb_news_item with the `id`.
@@ -266,7 +266,10 @@ async def cb_bond_auctions(
     items = [
         i
         for i in _news_rows(await _news_page(year))
-        if "نتیجه" in i["title"] and "حراج" in _norm(i["title"]) and "اوراق" in i["title"]
+        if "نتیجه" in (title := _norm(i["title"]))
+        and "حراج" in title
+        and "اوراق" in title
+        and "خرید قطعی اوراق" not in title
     ][:limit]
     arts = await asyncio.gather(*(cb_news_item(i["id"], 8000) for i in items))
     return {
@@ -302,18 +305,24 @@ def parse_omo(pdf: bytes) -> dict[str, Any]:
         text = pypdf.PdfReader(io.BytesIO(pdf)).pages[0].extract_text()
     except Exception as e:
         raise ApiError(f"Could not read the report PDF ({type(e).__name__}). Use its link instead.") from e
-    lines = [ln.strip() for ln in text.splitlines()]
+    lines = [_norm(ln) for ln in text.splitlines() if ln.strip()]
     out: dict[str, Any] = {}
-    start = next((i for i, ln in enumerate(lines) if ln.startswith("شماره حراج")), None)
+    start = next((i for i, ln in enumerate(lines) if ln.startswith("شماره حراج") and _nums(ln)), None)
     if start is None:
         return out
     out["auction_no"] = int(_nums(lines[start])[0])
-    vals = [(_nums(ln) or [None])[-1] for ln in lines[start + 1 : start + 8]]
-    if all(v is not None for v in vals):
+    repo_lines = lines[start + 1 : start + 10]
+    stance = repo_lines.pop(0) if repo_lines and repo_lines[0].startswith("موضع عملیاتی") else ""
+    if len(repo_lines) > 5 and repo_lines[5].startswith("حداقل نرخ توافق") and "مورد" in repo_lines[5]:
+        del repo_lines[4]  # The accepted rate follows the minimum rate in the newer report.
+    vals = [(_nums(ln) or [None])[-1] for ln in repo_lines[: len(_REPO_FIELDS)]]
+    if len(vals) == len(_REPO_FIELDS) and all(v is not None for v in vals):
         out["repo"] = {k: float(v) for k, v in zip(_REPO_FIELDS, vals, strict=True)}
         out["repo"]["banks_participating"] = int(out["repo"]["banks_participating"])
         out["repo"]["repo_days"] = int(out["repo"]["repo_days"])
-    out["outright_purchase_bids"] = not any("دريافت نشد" in ln or "دریافت نشد" in ln for ln in lines[:start])
+    out["outright_purchase_bids"] = stance != "موضع عملیاتی بانک مرکزی توافق بازخرید" and not any(
+        "دریافت نشد" in ln for ln in lines[:start]
+    )
     return out
 
 
